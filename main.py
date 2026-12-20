@@ -16,24 +16,27 @@ from pillow_heif import register_heif_opener
 register_heif_opener()
 
 # Import helper
-from collage_utils import generate_collage
+from collage_utils import CANVAS_SIZE, LAYOUTS, MIN_ZOOM, collage_slots, crop_box, generate_collage
 
 # State file path for save/load functionality
 STATE_FILE_PATH = Path.home() / '.weekly_photo_organizer_state.json'
 
 
-# --- Global State ---
-state = {
-    'year': datetime.date.today().year + 1,
-    'source_folder': '',
-    'images': [],  # List of Path objects
-    'weeks_data': {}, # Key: Week Number (0-52), Value: Path or None (Display Image)
-    'weeks_originals': {}, # Key: Week Number, Value: List[Path] (Original Source Images)
-    'dragged_image': None,
-    'drag_source': None, # 'source' or int (week number)
-    'preview_image': None, # current preview path
-    'weeks_collage_config': {}, # Key: Week Number, Value: {'spacing': int, 'slots': [configs...]}
-}
+# NiceGUI re-executes this script on page reload. Keep the desktop session
+# on the running application so a WebView reconnect cannot clear the calendar.
+if not hasattr(app.state, 'organizer'):
+    app.state.organizer = {
+        'year': datetime.date.today().year + 1,
+        'source_folder': '',
+        'images': [],  # List of Path objects
+        'weeks_data': {}, # Key: Week Number (0-52), Value: Path or None (Display Image)
+        'weeks_originals': {}, # Key: Week Number, Value: List[Path] (Original Source Images)
+        'dragged_image': None,
+        'drag_source': None, # 'source' or int (week number)
+        'preview_image': None, # current preview path
+        'weeks_collage_config': {}, # Per-week layout, spacing and photo crops
+    }
+state = app.state.organizer
 
 # --- Helper Functions ---
 
@@ -140,34 +143,20 @@ def refresh_week_display(week_num: int):
         state['weeks_collage_config'].pop(week_num, None)
     else:
         config = state['weeks_collage_config'].get(week_num, {})
-        state['weeks_data'][week_num] = generate_collage(
-            originals,
-            Path(state['source_folder']),
-            spacing=config.get('spacing', 0),
-            slot_configs=config.get('slots'),
-        )
-
-# Editor preview canvas: same 4:3 ratio as the 1600x1200 collage output,
-# small enough to fit the 1200x800 native window without clipping
-EDITOR_W, EDITOR_H = 720, 540
-PREVIEW_SCALE = EDITOR_W / 1600.0
-
-def get_editor_slot_dims(qty: int, spacing: int, idx: int) -> Tuple[float, float]:
-    """Slot size (w, h) in editor-preview pixels, mirroring the collage layouts."""
-    sp = spacing * PREVIEW_SCALE  # spacing is in collage pixels
-    if qty == 2:
-        return ((EDITOR_W - sp) / 2, EDITOR_H)
-    if qty == 3:
-        w = (EDITOR_W - sp) / 2
-        if idx == 0:
-            return (w, EDITOR_H)
-        return (w, (EDITOR_H - sp) / 2)
-    if qty >= 4:
-        return ((EDITOR_W - sp) / 2, (EDITOR_H - sp) / 2)
-    return (EDITOR_W, EDITOR_H)
+        try:
+            state['weeks_data'][week_num] = generate_collage(
+                originals, Path(state['source_folder']), spacing=config.get('spacing', 0),
+                slot_configs=config.get('slots'), layout=config.get('layout'),
+            )
+        except (OSError, ValueError) as e:
+            state['weeks_data'][week_num] = originals[0]
+            ui.notify(f'Could not create collage: {e}', type='negative')
 
 def save_state():
     """Saves current state to a JSON file for later resumption."""
+    if not state['source_folder']:
+        ui.notify('Select a source folder before saving.', type='warning')
+        return
     try:
         # Convert Path objects to strings for JSON serialization
         save_data = {
@@ -383,14 +372,19 @@ def refresh_grid_ui():
                 # Check if we have an image for this week
                 current_img = state['weeks_data'].get(week_num)
                 
+                is_collage = len(state['weeks_originals'].get(week_num, [])) > 1
+
                 def render_assigned_image(img_p, container):
                     with container:
                         container.clear()
                         # Make assigned image draggable too (to move to another week or back source)
                         with ui.image(img_p).classes('w-full h-20 object-contain rounded cursor-move') as img_el:
                             img_el.props('draggable')
-                            def on_drag_start_assigned(e, p=img_p, w=week_num):
-                                state['dragged_image'] = p
+                            if is_collage:
+                                img_el.props('fit=contain')
+                                img_el.bind_source_from(state, 'weeks_data', lambda data, w=week_num: data[w])
+                            def on_drag_start_assigned(e, w=week_num):
+                                state['dragged_image'] = state['weeks_data'][w]
                                 state['drag_source'] = w
                             img_el.on('dragstart', on_drag_start_assigned)
                             img_el.on('dragend', lambda e: clear_drag_state())
@@ -401,9 +395,11 @@ def refresh_grid_ui():
                     with drop_card:
                         with ui.context_menu():
                             ui.menu_item('Reset Cell', on_click=lambda w=week_num: reset_cell(w))
-                            # Add Adjust Collage Option if multi-image
-                            if week_num in state['weeks_originals'] and len(state['weeks_originals'][week_num]) > 1:
+                            if is_collage:
                                 ui.menu_item('Adjust Collage', on_click=lambda w=week_num: open_collage_editor(w))
+                    if is_collage:
+                        drop_card.props('title="Double-click to customize collage"')
+                        drop_card.on('dblclick.prevent', lambda e, w=week_num: open_collage_editor(w), args=[])
                 else:
                     with content_area:
                         ui.icon('add_photo_alternate', size='2em', color='grey-300')
@@ -540,303 +536,212 @@ with ui.column().classes('w-full h-screen p-0'):
              ui.notify("Error: Preview dialog not initialized", type='negative')
 
     # --- Collage Editor ---
-    # We maintain a reference to the active editor state
-    editor_state = {
-        'week_num': None,
-        'images': [], # list of paths
-        'img_sizes': [], # (w, h) per image, after EXIF rotation
-        'temp_configs': [], # list of {zoom, center_x, center_y}
-        'spacing': 0,
-        'dialog': None,
-        'image_elements': [], # UI references to update styles
-        'dragging_idx': None,
-        'drag_start': (0, 0), # x, y
-        'current_pan': [], # (tx, ty) for each slot
-    }
-    
-    async def open_collage_editor(week_num):
-        """Opens the interactive collage editor for a specific week."""
-        ui.notify('Opening editor...')
-        
-        originals = state['weeks_originals'].get(week_num, [])
-        if not originals or len(originals) < 2:
-            ui.notify('Not enough images to edit collage')
+    editor_dialog = ui.dialog()
+
+    def open_collage_editor(week_num):
+        originals = state['weeks_originals'].get(week_num, [])[:4]
+        qty = len(originals)
+        if qty < 2:
             return
-            
-        config = state['weeks_collage_config'].get(week_num, {})
-        
-        # Init State
-        editor_state['week_num'] = week_num
-        editor_state['images'] = originals
-        editor_state['spacing'] = config.get('spacing', 0)
-        
-        # Deep copy slots or init defaults
-        existing_slots = config.get('slots', [])
-        
-        editor_state['temp_configs'] = []
-        editor_state['current_pan'] = []
-        editor_state['img_sizes'] = []
+        try:
+            sizes = [get_display_size(path) for path in originals]
+        except (OSError, ValueError) as e:
+            ui.notify(f'Could not open photo: {e}', type='negative')
+            return
 
-        # Calculate in thread to avoid blocking
-        loop = asyncio.get_running_loop()
-        qty = len(originals)
+        # Work on a private draft. Closing the dialog discards all changes.
+        saved = state['weeks_collage_config'].get(week_num, {})
+        layouts = LAYOUTS[qty]
+        layout = saved['layout'] if saved.get('layout') in layouts else layouts[0]
+        saved_slots = saved.get('slots', [])
+        default_crop = {'center_x': 0.5, 'center_y': 0.5, 'zoom': 1.0}
+        crops = [default_crop.copy() for _ in originals]
+        for crop, previous in zip(crops, saved_slots):
+            crop.update(previous)
+            crop['zoom'] = max(MIN_ZOOM, crop['zoom'])
+        selected = 0
+        rects = []
+        frames, photos, buttons = [], [], {}
+        width, height = CANVAS_SIZE
 
-        for i in range(qty):
-            if i < len(existing_slots):
-                cfg = existing_slots[i].copy()
-            else:
-                cfg = {'center_x': 0.5, 'center_y': 0.5, 'zoom': 1.0}
-            editor_state['temp_configs'].append(cfg)
+        def position(rect):
+            x, y, w, h = rect
+            return (f'left: {100*x/width}%; top: {100*y/height}%; '
+                    f'width: {100*w/width}%; height: {100*h/height}%')
 
+        def display_crop(i, dx=0, dy=0):
+            # Drag distances are fractions of the visible slot, independent of window size.
+            w, h = sizes[i]
+            size = rects[i][2:]
+            crop = crops[i]
+            left, top, right, bottom = crop_box((w, h), size, crop)
+            if dx or dy:
+                crop['center_x'] = ((left + right) / 2 - dx * (right - left)) / w
+                crop['center_y'] = ((top + bottom) / 2 - dy * (bottom - top)) / h
+                left, top, right, bottom = crop_box((w, h), size, crop)
+                # Trying a different layout alone should not overwrite the chosen focal point.
+                crop['center_x'] = (left + right) / (2 * w)
+                crop['center_y'] = (top + bottom) / (2 * h)
+            vw, vh = right - left, bottom - top
+            photos[i].style(f'left: {-100*left/vw}%; top: {-100*top/vh}%; '
+                            f'width: {100*w/vw}%; height: {100*h/vh}%')
+
+        def set_layout(name):
+            nonlocal layout, rects
+            layout = name
+            gap = int(spacing.value)
+            spacing_label.set_text(f'{gap} px')
+            rects = collage_slots(qty, layout, gap)
+            for key, button in buttons.items():
+                active = key == layout
+                button.props(f'aria-pressed="{str(active).lower()}"')
+                button.style('background: #eff6ff; color: #2563eb; border-color: #2563eb' if active
+                             else 'background: white; color: #64748b; border-color: #dbe2ea')
+            for i, rect in enumerate(rects):
+                frames[i].style(position(rect))
+                display_crop(i)
+            selection.style(position(rects[selected]))
+
+        def select_photo(i):
+            nonlocal selected
+            selected = i
+            selection.style(position(rects[i]))
+            photo_label.set_text(f'Photo {i + 1} of {qty}')
+            zoom.value = crops[i]['zoom']
+            zoom_label.set_text(f'{zoom.value:.2f}×')
+
+        def set_zoom(e):
+            crops[selected]['zoom'] = e.value
+            zoom_label.set_text(f'{e.value:.2f}×')
+            display_crop(selected)
+
+        def wheel(e, i):
+            if not e.args['deltaY']:
+                return
+            select_photo(i)
+            step = 0.05 if e.args['deltaY'] < 0 else -0.05
+            zoom.value = max(MIN_ZOOM, min(5, round(zoom.value + step, 2)))
+
+        def reset_photo():
+            crops[selected] = default_crop.copy()
+            select_photo(selected)
+            display_crop(selected)
+
+        async def save_collage_edits():
+            if not save_button.enabled or not editor_dialog.value:
+                return
+            save_button.disable()
+            save_button.props('loading')
+            editor_dialog.props('persistent')
+            editor_card.props('inert')
+            previous_image = state['weeks_data'][week_num]
+            sorted_folder = get_sorted_folder()
+            config = {'layout': layout, 'spacing': int(spacing.value), 'slots': [c.copy() for c in crops]}
             try:
-                w, h = await loop.run_in_executor(None, get_display_size, originals[i])
+                # Keep WebView heartbeats running while Pillow decodes full-resolution photos.
+                result = await asyncio.to_thread(
+                    generate_collage, originals, Path(state['source_folder']),
+                    config['spacing'], config['slots'], config['layout'],
+                )
+            except (OSError, ValueError) as e:
+                if not editor_dialog.is_deleted:
+                    ui.notify(f'Could not save collage: {e}', type='negative')
+                return
+            finally:
+                if not editor_dialog.is_deleted:
+                    editor_dialog.props(remove='persistent')
+                    editor_card.props(remove='inert')
+                    save_button.props(remove='loading')
+                    save_button.enable()
 
-                # The preview image covers its slot, so one source pixel spans
-                # s_cover * zoom preview pixels. CSS applies translate(tx, ty)
-                # scale(zoom), i.e. tx is in unscaled slot pixels.
-                slot_w, slot_h = get_editor_slot_dims(qty, editor_state['spacing'], i)
-                s_cover = max(slot_w / w, slot_h / h)
-                tx = (0.5 - cfg['center_x']) * w * s_cover * cfg['zoom']
-                ty = (0.5 - cfg['center_y']) * h * s_cover * cfg['zoom']
-                editor_state['img_sizes'].append((w, h))
-                editor_state['current_pan'].append([tx, ty])
-            except Exception as e:
-                print(f"Error reading image {originals[i]}: {e}")
-                editor_state['img_sizes'].append(None)
-                editor_state['current_pan'].append([0, 0])
+            # A reconnected window may already have reassigned this week.
+            if state['weeks_data'].get(week_num) != previous_image or get_sorted_folder() != sorted_folder:
+                return
+            state['weeks_collage_config'][week_num] = config
+            state['weeks_data'][week_num] = result
 
-        render_editor_content.refresh()
+            # Keep an existing export in sync with the edited week.
+            message, status = 'Collage updated!', 'positive'
+            target = sorted_folder / f"{week_num:03d}.jpg"
+            if target.exists():
+                try:
+                    export_week(week_num, sorted_folder)
+                    message = f'Updated {sorted_folder.name}/{target.name}'
+                except Exception as e:
+                    message, status = f'Could not update {target.name}: {e}', 'negative'
+            if not editor_dialog.is_deleted:
+                editor_dialog.close()
+                ui.notify(message, type=status)
+
+        editor_dialog.clear()
+        with editor_dialog, ui.card().classes('p-0 gap-0 no-wrap').style('width: 1060px; max-width: 96vw') as editor_card:
+            with ui.row().classes('w-full items-center px-6 py-4 gap-3 border-b border-gray-200'):
+                ui.label('Customize Collage').classes('text-xl font-bold text-blue-900')
+                ui.label(f'Week {week_num:02d}').classes('text-gray-500')
+                ui.space()
+                ui.button('Cancel', on_click=editor_dialog.close).props('flat no-caps color=grey-8')
+                save_button = ui.button('Save', on_click=save_collage_edits).props('unelevated no-caps icon=check')
+            with ui.row().classes('w-full no-wrap gap-0'):
+                with ui.element('div').classes('flex flex-1 items-center justify-center bg-gray-100 p-5'):
+                    with ui.element('div').classes('relative bg-white shadow-md').style(
+                            'aspect-ratio: 4/3; width: min(100%, calc((100vh - 160px) * 4 / 3))'):
+                        for i, path in enumerate(originals):
+                            with ui.element('div').classes('absolute overflow-hidden cursor-grab select-none') as frame:
+                                frame.style('touch-action: none')
+                                frames.append(frame)
+                                photos.append(ui.image(path).props('draggable=false').classes('absolute pointer-events-none'))
+                                frame.on('pointerdown', lambda e, idx=i: select_photo(idx), js_handler="""
+                                    e => {
+                                        if (e.button !== 0) return;
+                                        e.currentTarget.setPointerCapture(e.pointerId);
+                                        e.currentTarget.lastX = e.clientX;
+                                        e.currentTarget.lastY = e.clientY;
+                                        emit({});
+                                    }""")
+                                frame.on('pointermove', lambda e, idx=i: display_crop(idx, **e.args), js_handler="""
+                                    e => {
+                                        const frame = e.currentTarget;
+                                        if (!frame.hasPointerCapture(e.pointerId)) return;
+                                        const box = frame.getBoundingClientRect();
+                                        emit({dx: (e.clientX - frame.lastX) / box.width,
+                                              dy: (e.clientY - frame.lastY) / box.height});
+                                        frame.lastX = e.clientX;
+                                        frame.lastY = e.clientY;
+                                    }""")
+                                frame.on('wheel.prevent', lambda e, idx=i: wheel(e, idx), args=['deltaY'])
+                        selection = ui.element('div').classes('absolute pointer-events-none').style(
+                            'box-shadow: inset 0 0 0 3px #2563eb, inset 0 0 0 4px white')
+
+                with ui.column().classes('p-6 gap-3 shrink-0').style('width: 290px'):
+                    ui.label('Layout').classes('font-bold text-base')
+                    with ui.grid(columns=2).classes('w-full gap-2'):
+                        for name in layouts:
+                            with ui.element('button').classes('column items-center rounded-lg border gap-1 py-2') as button:
+                                buttons[name] = button
+                                button.on('click', lambda e, key=name: set_layout(key), args=[])
+                                with ui.element('div').classes('relative').style('width: 44px; height: 33px'):
+                                    for rect in collage_slots(qty, name, 90):
+                                        ui.element('div').classes('absolute rounded-sm').style(
+                                            f'background: currentColor; {position(rect)}')
+                                ui.label(name).classes('text-xs font-medium')
+                    with ui.row().classes('w-full justify-between mt-2'):
+                        ui.label('Spacing')
+                        spacing_label = ui.label().classes('text-gray-500')
+                    spacing = ui.slider(min=0, max=50, value=saved.get('spacing', 0),
+                                        on_change=lambda: set_layout(layout)).classes('w-full')
+                    ui.separator()
+                    with ui.row().classes('w-full justify-between items-center'):
+                        photo_label = ui.label().classes('font-bold text-base')
+                        ui.button('Reset', on_click=reset_photo).props('flat dense no-caps icon=restart_alt')
+                    with ui.row().classes('w-full justify-between'):
+                        ui.label('Zoom')
+                        zoom_label = ui.label().classes('text-gray-500')
+                    zoom = ui.slider(min=MIN_ZOOM, max=5, step=0.01, value=1, on_change=set_zoom).classes('w-full')
+                    ui.label('Click a photo to select it. Drag to reposition or scroll to zoom.').classes('text-sm text-gray-500')
+
+        set_layout(layout)
+        select_photo(0)
         editor_dialog.open()
-
-    def render_editor_layout(container):
-        with container:
-            qty = len(editor_state['images'])
-            spacing = editor_state['spacing']
-            
-            # Reset UI refs
-            editor_state['image_elements'] = [None] * qty
-            
-            # Fixed aspect ratio container 4:3, scaled down from the
-            # 1600x1200 output. Specific px makes translation math easier.
-            W_preview = EDITOR_W
-            H_preview = EDITOR_H
-            
-            with ui.element('div').style(f'width: {W_preview}px; height: {H_preview}px; background: white; position: relative;') as canvas:
-                
-                # Helper to create slot div
-                def create_slot(idx, x, y, w, h):
-                    with ui.element('div').style(f'position: absolute; left: {x}px; top: {y}px; width: {w}px; height: {h}px; overflow: hidden; border: 1px solid #ddd;') as slot:
-                        # Event handlers on the SLOT (container) to handle mouse events
-                        
-                        img_path = editor_state['images'][idx]
-                        tx, ty = editor_state['current_pan'][idx]
-                        zoom = editor_state['temp_configs'][idx]['zoom']
-
-                        # Size the element to the full cover-scaled photo (not the
-                        # slot), centered, so panning reveals real photo content
-                        # beyond the slot edges — matching the generated collage.
-                        # Pass the Path directly so NiceGUI serves it itself
-                        # (handles spaces/special chars in paths).
-                        size = editor_state['img_sizes'][idx]
-                        if size:
-                            img_w, img_h = size
-                            s_cover = max(w / img_w, h / img_h)
-                            content_w = img_w * s_cover
-                            content_h = img_h * s_cover
-                            sizing = (f'position: absolute; left: 50%; top: 50%; '
-                                      f'width: {content_w}px; height: {content_h}px; '
-                                      f'margin-left: {-content_w / 2}px; margin-top: {-content_h / 2}px;')
-                            im = ui.image(img_path).style(sizing)
-                        else:
-                            im = ui.image(img_path).classes('w-full h-full')
-                        im.style(f'transform: translate({tx}px, {ty}px) scale({zoom}); transform-origin: center center; cursor: grab;')
-                        im.props('draggable="false"') # Prevent native ghost drag
-
-                        editor_state['image_elements'][idx] = im
-
-                        # Interaction Handlers
-                        # Generic .on() events deliver a GenericEventArguments whose
-                        # payload lives in e.args (clientX, deltaY, ...), not as attributes.
-                        def handle_mousedown(e, i=idx):
-                            editor_state['dragging_idx'] = i
-                            editor_state['drag_start'] = (e.args['clientX'], e.args['clientY'])
-
-                        def handle_mousemove(e):
-                            i = editor_state['dragging_idx']
-                            if i is not None:
-                                dx = e.args['clientX'] - editor_state['drag_start'][0]
-                                dy = e.args['clientY'] - editor_state['drag_start'][1]
-
-                                # Update Pan
-                                c_pan = editor_state['current_pan'][i]
-                                c_pan[0] += dx
-                                c_pan[1] += dy
-
-                                editor_state['drag_start'] = (e.args['clientX'], e.args['clientY'])
-
-                                # Update UI
-                                update_slot_transform(i)
-
-                        def handle_mouseup(e):
-                            editor_state['dragging_idx'] = None
-
-                        # Scroll for Zoom (Ctrl/Cmd + wheel)
-                        def handle_wheel(e, i=idx):
-                            if e.args.get('ctrlKey') or e.args.get('metaKey'):  # Meta is Cmd on Mac
-                                current_zoom = editor_state['temp_configs'][i]['zoom']
-                                factor = 0.95 if e.args['deltaY'] > 0 else 1.05
-                                new_zoom = max(0.1, min(5.0, current_zoom * factor))
-                                editor_state['temp_configs'][i]['zoom'] = new_zoom
-                                update_slot_transform(i)
-
-                        im.on('mousedown', handle_mousedown, args=['clientX', 'clientY'])
-                        # Move/up on the slot so fast drags aren't lost; throttle to
-                        # keep the websocket traffic reasonable.
-                        slot.on('mousemove', handle_mousemove, args=['clientX', 'clientY'], throttle=0.05)
-                        slot.on('mouseup', handle_mouseup)
-                        slot.on('mouseleave', handle_mouseup) # Safety
-                        # .prevent stops the page from scrolling while zooming
-                        slot.on('wheel.prevent', handle_wheel, args=['deltaY', 'ctrlKey', 'metaKey'])
-                        
-                        
-                # Define Geometry based on Qty & Spacing
-                sp = spacing * PREVIEW_SCALE
-
-                if qty == 2:
-                    w, h = get_editor_slot_dims(qty, spacing, 0)
-                    create_slot(0, 0, 0, w, h)
-                    create_slot(1, w + sp, 0, w, h)
-                elif qty == 3:
-                    w_left, _ = get_editor_slot_dims(qty, spacing, 0)
-                    _, h_top = get_editor_slot_dims(qty, spacing, 1)
-                    create_slot(0, 0, 0, w_left, H_preview)
-                    create_slot(1, w_left + sp, 0, w_left, h_top)
-                    create_slot(2, w_left + sp, h_top + sp, w_left, h_top)
-                elif qty >= 4:
-                     w, h = get_editor_slot_dims(qty, spacing, 0)
-                     create_slot(0, 0, 0, w, h)
-                     create_slot(1, w + sp, 0, w, h)
-                     create_slot(2, 0, h + sp, w, h)
-                     create_slot(3, w + sp, h + sp, w, h)
-
-    def update_slot_transform(idx):
-        im_el = editor_state['image_elements'][idx]
-        if im_el:
-            tx, ty = editor_state['current_pan'][idx]
-            z = editor_state['temp_configs'][idx]['zoom']
-            im_el.style(f'transform: translate({tx}px, {ty}px) scale({z}); transform-origin: center center;')
-    
-    async def save_collage_edits():
-        ui.notify('Saving collage...')
-        w_num = editor_state['week_num']
-        originals = editor_state['images']
-        qty = len(originals)
-        spacing = editor_state['spacing']
-
-        # 1. Convert Pan/Zoom back to normalized CenterX/Y.
-        # Inverse of calculate_pan: the preview image covers its slot
-        # (object-fit: cover), so one source pixel spans s_cover * zoom
-        # preview pixels, and cx = 0.5 - tx / (orig_w * s_cover * zoom).
-        final_configs = []
-        for i, config_data in enumerate(editor_state['temp_configs']):
-            tx, ty = editor_state['current_pan'][i]
-            zoom = config_data['zoom']
-
-            try:
-                orig_w, orig_h = get_display_size(originals[i])
-                slot_w, slot_h = get_editor_slot_dims(qty, spacing, i)
-                s_cover = max(slot_w / orig_w, slot_h / orig_h)
-
-                cx = 0.5 - tx / (orig_w * s_cover * zoom)
-                cy = 0.5 - ty / (orig_h * s_cover * zoom)
-
-                # Clamp the crop window inside the photo, mirroring the
-                # generator, so reopening the editor matches the output
-                target_aspect = slot_w / slot_h
-                if orig_w / orig_h > target_aspect:
-                    vis_w = orig_h * target_aspect / zoom
-                    vis_h = orig_h / zoom
-                else:
-                    vis_w = orig_w / zoom
-                    vis_h = (orig_w / target_aspect) / zoom
-
-                if vis_w < orig_w:
-                    half = (vis_w / 2) / orig_w
-                    cx = min(max(cx, half), 1 - half)
-                else:
-                    cx = 0.5
-                if vis_h < orig_h:
-                    half = (vis_h / 2) / orig_h
-                    cy = min(max(cy, half), 1 - half)
-                else:
-                    cy = 0.5
-
-                final_configs.append({
-                    'center_x': cx,
-                    'center_y': cy,
-                    'zoom': zoom
-                })
-            except Exception as e:
-                print(f"Error calcing config for {i}: {e}")
-                final_configs.append({'center_x': 0.5, 'center_y': 0.5, 'zoom': 1.0})
-
-        # 2. Update State & Regenerate
-        state['weeks_collage_config'][w_num] = {
-            'spacing': spacing,
-            'slots': final_configs
-        }
-        refresh_week_display(w_num)
-
-        refresh_grid_ui()
-        if editor_state['dialog']:
-            editor_state['dialog'].close()
-        ui.notify('Collage updated!')
-
-        # 3. If this week was already exported, update the exported file too
-        sorted_folder = get_sorted_folder()
-        target = sorted_folder / f"{w_num:03d}.jpg"
-        if target.exists():
-            try:
-                export_week(w_num, sorted_folder)
-                ui.notify(f'Updated {sorted_folder.name}/{target.name}', type='positive')
-            except Exception as e:
-                ui.notify(f'Could not update {target.name}: {e}', type='negative')
-
-    # 3. Define the Dialog ONCE (Global Scope in layout)
-    # 'no-wrap' is essential: Quasar's .flex class adds flex-wrap: wrap, which
-    # in short windows wraps the canvas into a second column off-screen,
-    # making the dialog look blank.
-    with ui.dialog() as editor_dialog, ui.card().classes('w-full max-w-7xl h-[90vh] p-0 flex flex-col no-wrap'):
-         editor_state['dialog'] = editor_dialog
-         
-         # Header
-         with ui.row().classes('w-full bg-gray-100 p-2 items-center justify-between'):
-             ui.label('Adjust Collage (Drag to Pan, Cmd+Scroll to Zoom)').classes('font-bold')
-             with ui.row().classes('gap-2'):
-                 ui.button('Cancel', on_click=editor_dialog.close).classes('bg-red-400')
-                 ui.button('Save', on_click=save_collage_edits).classes('bg-green-600')
-         
-         # Refreshable Content Area
-         @ui.refreshable
-         def render_editor_content():
-             # Controls
-             with ui.row().classes('px-4 py-2 gap-4 items-center'):
-                 ui.label('Frame Spacing:')
-                 def update_spacing(e):
-                     editor_state['spacing'] = int(e.value)
-                     render_editor_content.refresh()
-                     
-                 ui.slider(min=0, max=50, value=editor_state['spacing'], on_change=update_spacing).classes('w-48')
-
-             # Canvas Area
-             # 1. Ensure refreshable container fills space
-             # 2. Add border to verify visibility
-             with ui.element('div').classes('w-full flex-grow relative bg-gray-200 overflow-hidden flex items-center justify-center') as container:
-                 render_editor_layout(container)
-                 
-         with ui.column().classes('w-full flex-grow p-0 gap-0'):
-             render_editor_content()
-
 
     # 1. Header
     with ui.row().classes('w-full bg-blue-100 p-4 items-center gap-4'):
@@ -884,7 +789,7 @@ with ui.column().classes('w-full h-screen p-0'):
             except Exception as e:
                 ui.notify(f"Error picking folder: {e}", type='negative')
 
-        folder_input = ui.input('Source Directory').classes('w-96').props('readonly')
+        folder_input = ui.input('Source Directory', value=state['source_folder']).classes('w-96').props('readonly')
         ui.button('Select Source', icon='folder', on_click=pick_folder)
         
         ui.space()
@@ -913,4 +818,4 @@ with ui.column().classes('w-full h-screen p-0'):
 # Start the App
 if __name__ in {"__main__", "__mp_main__"}:
     # Note: 'native=True' creates a standalone window.
-    ui.run(title='Weekly Photo Organizer', native=True, window_size=(1200, 800))
+    ui.run(title='Weekly Photo Organizer', native=True, window_size=(1200, 800), reload=False)
